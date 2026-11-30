@@ -34,7 +34,7 @@ import pandas as pd
 
 from reports.assignment_report import ACCURACY_DAYS, ACCURACY_TOP
 from reports.expertise_model import (EXPERTISE_HALF_LIFE_DAYS, Relations, SimilarTickets, _experience, domain_weights,  # noqa: F401
-                                     build_similar, early_text, expertise_scorer)
+                                     build_similar, early_text, expertise_scorer, ParentHistory, parent_owners, with_parent)
 
 Scorer = Callable[[pd.Series, pd.DataFrame, "Relations"], pd.Series]
 
@@ -75,18 +75,21 @@ BASE_VARIANTS: dict[str, Scorer] = {
     "related w=1 k=3": related(1.0, 3)}
 
 
-def build_variants(tickets: pd.DataFrame, people: list[str], texts: pd.Series | None = None) -> dict[str, Scorer]:
-    """The variants to compare; the similar-ticket ones too when the tickets' early text is given."""
+def build_variants(tickets: pd.DataFrame, people: list[str], owners: dict[str, str] | None = None,
+                   history: pd.DataFrame | None = None) -> dict[str, Scorer]:
+    """Today's scoring, and with the parent's history added (several weights; buckets kept; the parent's owner)."""
     variants = dict(BASE_VARIANTS)
-    variants["app today (domains + similar-other x3)"] = expertise_scorer(build_similar(tickets, people))
-    if texts is not None:
-        model = SimilarTickets(tickets, texts, people)
-        variants.update({
-            "similar k=10 (alone)": similar(model, 10),
-            "similar k=10, other requesters (alone)": similar(model, 10, other_requesters=True),
-            "domains + similar-other x1": similar(model, 10, 1.0, True, all_domains),
-            "domains + similar-other x3": similar(model, 10, 3.0, True, all_domains),
-            "domains + similar-other x6": similar(model, 10, 6.0, True, all_domains)})
+    today = expertise_scorer(build_similar(tickets, people))
+    variants["today (domains + similar-other)"] = today
+    parents = ParentHistory(tickets, people, owners, bucket=None, history=history)
+    capped = ParentHistory(tickets, people, owners, bucket=30, history=history)
+    for weight in (0.5, 1.0, 2.0, 4.0):
+        variants[f"today + parent share x{weight:g}"] = with_parent(today, parents, weight, 0.0)
+    variants["today + parent share x2, parents over 30 tickets ignored"] = with_parent(today, capped, 2.0, 0.0)
+    if owners:
+        for owner in (0.5, 1.0):
+            variants[f"today + parent share x2 + owner x{owner:g}"] = with_parent(today, parents, 2.0, owner)
+        variants["today + owner x1 only"] = with_parent(today, parents, 0.0, 1.0)
     return variants
 
 

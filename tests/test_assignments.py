@@ -166,3 +166,31 @@ def test_secondary_domains_count_unless_they_are_hubs(asg):
     only_primary = asg.domain_accuracy(t, today, ["Ana", "Ben"], days=30)
     combined = asg.domain_accuracy(t, today, ["Ana", "Ben"], days=30, scorer=em.expertise_scorer(None))
     assert only_primary["hit"] == 0.0 and combined["hit"] == 1.0
+
+
+def _child(key, assignee, summary, parent, status="Done", done_days_ago=10):
+    return {**_issue(key, assignee, summary, status=status, done_days_ago=done_days_ago, start_in_days=1 if status != "Done" else None),
+            "parent": parent}
+
+
+def test_project_work_follows_whoever_has_been_working_on_the_parent(asg):
+    rows = _team()                                   # Ana knows BigQuery, Ben and Cara do the wiki
+    rows += [_child(f"P-{i}", "Cara", f"Update the onboarding wiki, part {i}", "FEAT-1", done_days_ago=3 + i) for i in range(4)]
+    rows += [_child("NEW", "Unassigned", "BigQuery slot reservation", "FEAT-1", status="To Do")]
+    rows += [_issue("KT", "Unassigned", "BigQuery slot reservation", status="To Do", start_in_days=1)]    # same text, no parent
+    out, plan = _plan(asg, rows)
+    assert plan.loc["NEW", "Work Type"] == "Project" and plan.loc["KT", "Work Type"] == "KTLO"
+    assert plan.loc["KT", "Suggested"] == "Ana"                                  # KTLO: domain experience, as before
+    assert plan.loc["NEW", "Suggested"] == "Cara"                                # project: the people already on FEAT-1
+    assert "FEAT-1" in plan.loc["NEW", "Why"]
+    options = out["options"]["NEW"].set_index("Person")
+    assert options.loc["Cara", "Parent Work %"] == 100 and options.loc["Ana", "Parent Work %"] == 0
+
+
+def test_the_parents_owner_is_favoured(asg):
+    rows = _team()
+    rows.append({**_issue("FEAT-2", "Ben", "Platform migration", status="In Progress", start_in_days=0), "issuetype": "Feature"})
+    rows.append(_child("NEW", "Unassigned", "Update the onboarding wiki", "FEAT-2", status="To Do"))
+    out, plan = _plan(asg, rows)
+    assert plan.loc["NEW", "Suggested"] == "Ben" and "owns the parent FEAT-2" in plan.loc["NEW", "Why"]
+    assert out["options"]["NEW"].set_index("Person").loc["Ben", "Owns Parent"] == "yes"

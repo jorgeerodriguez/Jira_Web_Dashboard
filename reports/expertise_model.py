@@ -10,6 +10,12 @@ A person's experience for a ticket is the sum of two kinds of evidence:
   habit instead of finding skill (a requester alone "predicts" 75% of top-3s in the back-test, and would also lock in
   the requesters who already lean on one engineer).
 
+- Parent history: work that is part of a project (a ticket with a parent) tends to stay with the people already working
+  on it. The people who finished the parent's other tickets share PARENT_WEIGHT of credit by their (recency-weighted)
+  share of that work, and the parent's own assignee (a Feature's owner, or a sub-task's parent ticket) gets OWNER_WEIGHT.
+  Tickets with no parent are KTLO and are scored on domains and similar tickets alone. (A BUCKET_SIZE limit would ignore
+  catch-all parents with many tickets; it didn't help in the back-test, so it is off.)
+
 Chosen with reports/assignment_experiments.py (docs/assignment_experiments/run.py): on the last 90 days of completed
 PE tickets it raised the top-3 hit rate from 55.1% to 58.0% (better on 39 tickets, worse on 13, p < 0.001).
 The weights are the ones tried there, not tuned values.
@@ -28,6 +34,9 @@ HUB_SHARE = 0.10
 SIMILAR_K = 10
 SIMILAR_WEIGHT = 3.0
 MIN_SIMILARITY = 0.1
+BUCKET_SIZE = None            # catch-all parents are kept: ignoring those over 30 tickets scored no better (63.3% vs 63.6%)
+PARENT_WEIGHT = 2.0
+OWNER_WEIGHT = 1.0
 
 
 class Relations:
@@ -141,5 +150,84 @@ def expertise_scorer(model: SimilarTickets | None):
         out = _experience(prior, domain_weights(list(t["domains"]), domain, rel.hubs))
         if model is not None:
             out = out.add(SIMILAR_WEIGHT * model.credit(t, SIMILAR_K, other_requesters=True), fill_value=0.0)
+        return out
+    return score
+
+
+class ParentHistory:
+    """Who has been working on a ticket's parent: finished sibling tickets, and the parent's own assignee."""
+
+    def __init__(self, tickets: pd.DataFrame, people: list[str], owners: dict[str, str] | None = None,
+                 bucket: int | None = BUCKET_SIZE, history: pd.DataFrame | None = None):
+        """`owners` = each parent's current assignee. With the change `history` (data/fetch_change_history), a back-test can
+        ask who owned the parent *when the ticket was created*, not who holds it now."""
+        self.owners, self.bucket = owners or {}, bucket
+        self._changes: dict[str, list] = {}
+        if history is not None and len(history) and self.owners:
+            ch = history[history["field"].eq("assignee") & history["key"].isin(self.owners)].copy()
+            ch["when"] = pd.to_datetime(ch["at"], utc=True).dt.tz_convert(None)
+            for k, g in ch.sort_values("when").groupby("key"):
+                self._changes[k] = [(w, f or None, to or None) for w, f, to in zip(g["when"], g["frm"], g["to"])]
+        self.people = set(people)
+        if "parent" not in tickets.columns:                      # data fetched before parents were kept: everything is KTLO
+            tickets = tickets.assign(parent=pd.NA)
+        has = tickets[tickets["parent"].notna()]
+        self.size = has["parent"].value_counts().to_dict()
+        done = has[has["outcome"].eq("Done") & has["assignee_name"].isin(people) & has["closed_day"].notna()]
+        self.done = {k: g[["key", "assignee_name", "closed_day"]] for k, g in done.groupby("parent")}
+
+    def is_project(self, t: pd.Series) -> bool:
+        """Part of a real project: it has a parent, and the parent isn't a catch-all bucket."""
+        parent = t.get("parent") if hasattr(t, "get") else None
+        return isinstance(parent, str) and (self.bucket is None or self.size.get(parent, 0) <= self.bucket)
+
+    def shares(self, t: pd.Series, as_of: pd.Timestamp | None = None) -> pd.Series:
+        """Each person's share (0 to 1) of the recency-weighted work finished on the parent's other tickets."""
+        as_of = as_of if as_of is not None else t["created_day"]
+        if not self.is_project(t) or t["parent"] not in self.done:
+            return pd.Series(dtype=float)
+        g = self.done[t["parent"]]
+        g = g[(g["closed_day"] < as_of) & (g["key"] != t["key"])]
+        if g.empty:
+            return pd.Series(dtype=float)
+        w = 0.5 ** ((as_of - g["closed_day"]).dt.days.clip(lower=0) / float(EXPERTISE_HALF_LIFE_DAYS))
+        credit = w.groupby(g["assignee_name"]).sum()
+        return credit / credit.sum()
+
+    def owner(self, t: pd.Series, as_of: pd.Timestamp | None = None) -> str | None:
+        """The parent's own assignee (as of `as_of` when the change history is known), when they are on the team."""
+        if not self.is_project(t):
+            return None
+        who, changes = self.owners.get(t["parent"]), self._changes.get(t["parent"])
+        if as_of is not None and changes:
+            before = [c for c in changes if c[0] <= as_of]
+            who = before[-1][2] if before else changes[0][1]
+        return who if who in self.people else None
+
+
+def parent_owners(df_issues: pd.DataFrame) -> dict[str, str]:
+    """Each ticket that is somebody's parent -> its current assignee (a Feature's owner, a sub-task's parent ticket's assignee)."""
+    if "parent" not in df_issues.columns:
+        return {}
+    parents = set(df_issues["parent"].dropna())
+    held = df_issues[df_issues["key"].isin(parents)].dropna(subset=["assignee_name"])
+    return dict(zip(held["key"], held["assignee_name"]))
+
+
+def with_parent(base, parents: ParentHistory | None, weight: float = PARENT_WEIGHT, owner_weight: float = OWNER_WEIGHT):
+    """Wrap a scorer so a project ticket also favours the people working on its parent.
+
+    The base score is scaled so its best person is 1, then `weight` x their share of the parent's work and
+    `owner_weight` for the parent's assignee are added: KTLO tickets (no parent) keep the base ranking."""
+    def score(t: pd.Series, prior: pd.DataFrame, rel: Relations) -> pd.Series:
+        out = base(t, prior, rel)
+        if parents is None or not parents.is_project(t):
+            return out
+        if len(out) and out.max() > 0:
+            out = out / out.max()
+        out = out.add(weight * parents.shares(t), fill_value=0.0)
+        owner = parents.owner(t, t.get("created_day") if parents._changes else None)
+        if owner and owner_weight:
+            out = out.add(pd.Series({owner: owner_weight}), fill_value=0.0)
         return out
     return score

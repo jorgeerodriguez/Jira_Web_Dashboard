@@ -45,6 +45,7 @@ def _fetch() -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--issues", type=Path, help="pickled tickets instead of fetching from Jira")
+    parser.add_argument("--history", type=Path, help="pickled change history: replays who owned each parent at the time (else today's owner, which flatters the owner variants)")
     parser.add_argument("--save-issues", type=Path, help="save the fetched tickets here, so the next run can use --issues")
     args = parser.parse_args()
     df = pd.read_pickle(args.issues) if args.issues else _fetch()
@@ -64,9 +65,17 @@ def main() -> None:
     people = [p for p in people if str(p).strip().casefold() not in ar.DEPARTED_MEMBERS]
     print(f"{len(t):,} PE tickets, {len(people)} candidates.\n")
 
-    texts = pd.Series([ex.early_text(r) for _, r in t.iterrows()], index=t["key"].to_numpy())
-    texts = texts[~texts.index.duplicated()]
-    variants = ex.build_variants(t, people, texts)
+    owners = ex.parent_owners(df)
+    history = pd.read_pickle(args.history) if args.history else None
+    variants = ex.build_variants(t, people, owners, history)
+    has_parent = set(t.loc[t["parent"].notna(), "key"])
+    done = t[t["outcome"].eq("Done") & t["closed_day"].notna()]
+    siblings = set()                                                   # children with a finished sibling from before they were created
+    for _, r in t[t["outcome"].eq("Done") & t["parent"].notna()].iterrows():
+        if ((done["parent"] == r["parent"]) & (done["key"] != r["key"]) & (done["closed_day"] < r["created_day"])).any():
+            siblings.add(r["key"])
+    groups = {"all": None, "no parent (KTLO)": set(t["key"]) - has_parent, "has a parent": has_parent,
+              "parent with finished siblings": siblings}
     for days in (ar.ACCURACY_DAYS, 45):
         out = ex.compare(t, today, people, days=days, variants=variants)
         print(f"── Tickets completed in the last {days} days ──")
@@ -78,6 +87,15 @@ def main() -> None:
                 c = ex.paired(base, r)
                 print(f"  {name:42s} better on {c['b_only']:3d}, worse on {c['a_only']:3d}   p = {c['p']:.3f}")
         print()
+        rows = []
+        for name, r in out["results"].items():
+            row = {"Variant": name}
+            for g, keys in groups.items():
+                hits = r["per_ticket"] if keys is None else r["per_ticket"][r["per_ticket"].index.isin(keys)]
+                row[f"{g} ({len(hits)})"] = round(100 * hits.mean(), 1) if len(hits) else None
+            rows.append(row)
+        print("Top-3 hit % by kind of ticket:")
+        print(pd.DataFrame(rows).to_string(index=False), "\n")
         if days == ar.ACCURACY_DAYS:
             print("── By domain (Top-3 hit %, most tickets first) ──")
             print(out["by_domain"].to_string(index=False), "\n")

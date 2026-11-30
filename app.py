@@ -1828,7 +1828,7 @@ elif selected == "🧭  Suggested Assignments":
         st.info("📥 Fetch Jira tickets from the sidebar to see suggested assignments.")
     else:
         with st.spinner("Trying each ticket in each person's queue…"):
-            asg = build_assignment_visuals(df_issues)
+            asg = build_assignment_visuals(df_issues, change_history=st.session_state.get("jira_change_history"))
         if asg["error_message"]:
             st.warning(asg["error_message"])
         else:
@@ -1850,6 +1850,9 @@ elif selected == "🧭  Suggested Assignments":
                     "who have left the team.\n"
                     "- **Domain experience:** recent tickets in the ticket's domains (from titles, descriptions and comments, "
                     "using the same domain list as darkstar's Intake page); recent work counts more.\n"
+                    "- **Project or KTLO:** a ticket with a parent is project work: it also favours whoever has been "
+                    "working on that parent (their share of its finished work, and the parent's own assignee). A ticket "
+                    "with no parent is KTLO and is scored on domains and similar tickets alone.\n"
                     "- **Similar past tickets:** credit for finishing tickets that read like this one (title and "
                     "description), leaving out the same requester's tickets so the plan follows skill, not routing habit.\n"
                     "- **Availability and SLA:** each ticket is tried in each person's queue (their current work first, "

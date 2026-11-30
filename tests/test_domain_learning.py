@@ -326,3 +326,32 @@ def test_similar_tickets_can_leave_out_the_same_requester():
     assert model.credit(test, 10, other_requesters=True).index.tolist() == ["Ben"]     # Req1's own history is ignored
     assert ex.paired({"per_ticket": pd.Series({"a": True, "b": False, "c": False})},
                      {"per_ticket": pd.Series({"a": True, "b": True, "c": False})}) == {"b_only": 1, "a_only": 0, "p": 1.0}
+
+
+def test_parent_history_shares_work_and_replays_the_owner():
+    from reports import expertise_model as em
+    day = pd.Timestamp
+    rows = [{"key": f"S{i}", "parent": "F-1", "assignee_name": p, "outcome": "Done", "created_day": day("2026-01-01"),
+             "closed_day": day("2026-02-01")} for i, p in enumerate(["Ana", "Ana", "Ana", "Ben"])]
+    rows.append({"key": "T", "parent": "F-1", "assignee_name": "Cy", "outcome": "Done", "created_day": day("2026-03-01"),
+                 "closed_day": day("2026-03-05")})
+    rows.append({"key": "K", "parent": None, "assignee_name": "Cy", "outcome": "Done", "created_day": day("2026-03-01"),
+                 "closed_day": day("2026-03-05")})
+    t = pd.DataFrame(rows)
+    hist = pd.DataFrame({"key": ["F-1", "F-1"], "field": ["assignee", "assignee"], "frm": ["Ana", "Ben"], "to": ["Ben", "Cy"],
+                         "at": [day("2026-02-10", tz="UTC"), day("2026-04-01", tz="UTC")]})
+    ph = em.ParentHistory(t, ["Ana", "Ben", "Cy"], {"F-1": "Cy"}, history=hist)
+    ticket = t[t["key"] == "T"].iloc[0]
+    shares = ph.shares(ticket)
+    assert shares["Ana"] > shares["Ben"] and shares.sum() == pytest.approx(1.0) and "Cy" not in shares   # the ticket itself never counts
+    assert ph.owner(ticket) == "Cy" and ph.owner(ticket, day("2026-03-01")) == "Ben" and ph.owner(ticket, day("2026-02-01")) == "Ana"
+    ktlo = t[t["key"] == "K"].iloc[0]
+    assert not ph.is_project(ktlo) and ph.shares(ktlo).empty and ph.owner(ktlo) is None
+    # A KTLO ticket keeps the base ranking; a project ticket adds the parent's people to it.
+    base = lambda t_, p, r: pd.Series({"Cy": 1.0})                                         # noqa: E731
+    score = em.with_parent(base, ph)
+    assert score(ktlo, None, None).to_dict() == {"Cy": 1.0}
+    boosted = score(ticket, None, None)
+    assert boosted["Ana"] > boosted["Cy"] > 0 and boosted["Ben"] > boosted["Cy"]           # Ana did most of F-1; Ben owned it then
+    owners = em.parent_owners(pd.DataFrame({"key": ["F-1", "X"], "parent": [None, "F-1"], "assignee_name": ["Ana", "Bo"]}))
+    assert owners == {"F-1": "Ana"}

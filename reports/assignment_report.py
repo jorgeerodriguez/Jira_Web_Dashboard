@@ -10,6 +10,8 @@ CANDIDATE_DAYS days, plus NEW_MEMBERS (new hires, before they have that track re
 (excluded assignees are already left out by prepare_tickets).
 
 Each candidate is scored on what the other pages already measure:
+- Work type: a ticket with a parent is Project work (part of a Feature or another ticket) and also favours whoever has
+  been working on that parent; a ticket with no parent is KTLO and is scored on domains and similar tickets alone.
 - Expertise: recency-weighted completed (1.0) and active (0.5) tickets in the ticket's domains (the primary at full
   weight, the others at half, hub domains only as the primary), tagged from title + description + human comments
   with the shared taxonomy (reports/domains.py), plus credit for finishing similar past tickets from other
@@ -36,8 +38,9 @@ from reports import domains
 from reports import executive_summary as es
 from reports import in_progress_report as ipr
 from reports.atc_sequence import build_atc_sequence
-from reports.expertise_model import (EXPERTISE_HALF_LIFE_DAYS, SIMILAR_K, SIMILAR_WEIGHT, Relations, build_similar,
-                                     domain_weights, expertise_scorer)
+from reports.expertise_model import (EXPERTISE_HALF_LIFE_DAYS, OWNER_WEIGHT, PARENT_WEIGHT, SIMILAR_K, SIMILAR_WEIGHT,
+                                     ParentHistory, Relations, build_similar, domain_weights, expertise_scorer,
+                                     parent_owners, with_parent)
 from reports.jira_assign import account_ids
 
 
@@ -57,6 +60,7 @@ WEIGHT_EXPERTISE, WEIGHT_AVAILABILITY = 0.6, 0.4
 LOAD_PENALTY, LOAD_PENALTY_FROM = 0.15, 1.3      # penalise when current WIP is 1.3x+ the usual
 PLAN_BALANCE_PENALTY = 0.08                      # per ticket already suggested to the same person in this plan
 STRETCH_MAX_SHARE = 0.5                          # stretch = some exposure, but at most half the top expert's
+PARENT_NOTE_MIN = 0.2                            # mention a parent's finished work in the reason from this share
 SIMILAR_NOTE_MIN = 0.1                           # mention similar past tickets in the reason only when they are real evidence
 ACCURACY_DAYS = 90                               # back-test: tickets completed in this window
 ACCURACY_TOP = 3
@@ -220,7 +224,8 @@ def _sla_fit(ticket: pd.Series, trial: dict, today, hol) -> bool:
     return trial["work_p85"] <= ticket["sla_bd"]
 
 
-def build_assignment_visuals(df_issues: pd.DataFrame) -> dict:
+def build_assignment_visuals(df_issues: pd.DataFrame, change_history: pd.DataFrame | None = None) -> dict:
+    """`change_history` lets the scorecard replay who owned each parent when a ticket was created."""
     if df_issues is None or df_issues.empty:
         return _empty_payload("No ticket data available.")
     required = {"key", "status", "assignee_name", "issuetype", "created", "updated"}
@@ -257,7 +262,10 @@ def build_assignment_visuals(df_issues: pd.DataFrame) -> dict:
 
     matrix = expertise_matrix(t, today, people)
     similar = build_similar(t, people)
-    payload_accuracy = domain_accuracy(t, today, people, scorer=expertise_scorer(similar))
+    owners = parent_owners(df_issues)
+    parents = ParentHistory(t, people, owners)                                      # for the plan: today's owners
+    replay = ParentHistory(t, people, owners, history=change_history)                      # for the scorecard: owners then
+    payload_accuracy = domain_accuracy(t, today, people, scorer=with_parent(expertise_scorer(similar), replay))
     hubs = Relations(t["domains"]).hubs
     wip_now = in_progress.groupby("assignee_name").size()
     load = pd.DataFrame({"Person": people,
@@ -295,6 +303,16 @@ def build_assignment_visuals(df_issues: pd.DataFrame) -> dict:
                   if len(neighbours) else pd.Series(0.0, index=people))
         column = column + SIMILAR_WEIGHT * credit
         top = float(column.max()) if len(column) else 0.0
+        # Project work (the ticket has a parent) also favours whoever has been working on that parent: their share of
+        # the parent's finished work, and the parent's own assignee. KTLO (no parent) keeps the ranking above.
+        project = parents.is_project(ticket)
+        share = parents.shares(ticket, as_of=today) if project else pd.Series(dtype=float)
+        parent_owner = parents.owner(ticket) if project else None
+        if project and (len(share) or parent_owner):
+            total = (column / top if top > 0 else column) + PARENT_WEIGHT * share.reindex(people).fillna(0.0)
+            if parent_owner:
+                total[parent_owner] += OWNER_WEIGHT
+            column, top = total, float(total.max())
         trials = {p: queues.try_ticket(p, ticket) for p in people}
         latest = max(v["finish_p85"] for v in trials.values()) or 1.0
         scored = []
@@ -305,7 +323,8 @@ def build_assignment_visuals(df_issues: pd.DataFrame) -> dict:
                      - (LOAD_PENALTY if p in overloaded else 0) - PLAN_BALANCE_PENALTY * given.get(p, 0))
             scored.append({"person": p, "fits_sla": _sla_fit(ticket, trials[p], today, hol), "score": score,
                            "expertise": expertise, "domain_weight": float(own.get(p, 0.0)),
-                           "similar_credit": float(credit.get(p, 0.0)), **trials[p]})
+                           "similar_credit": float(credit.get(p, 0.0)), "parent_share": float(share.get(p, 0.0)),
+                           "owns_parent": p == parent_owner, **trials[p]})
         ranked = sorted(scored, key=lambda s: (not s["fits_sla"], -s["score"]))
         best = ranked[0]
         backup = next((s for s in ranked[1:]), None)
@@ -326,6 +345,10 @@ def build_assignment_visuals(df_issues: pd.DataFrame) -> dict:
             why.append("no domain recognised (chosen on similar past tickets and availability)")
         else:
             why.append("no domain recognised (chosen for availability)")
+        if best["owns_parent"]:
+            why.append(f"owns the parent {ticket['parent']}")
+        if best["parent_share"] >= PARENT_NOTE_MIN:
+            why.append(f"did {best['parent_share']:.0%} of the finished work on {ticket['parent']}")
         if best["similar_credit"] >= SIMILAR_NOTE_MIN and len(neighbours):
             mine = neighbours[neighbours["assignee_name"] == best["person"]]
             why.append(f"finished similar work, e.g. {mine.iloc[0]['key']}")
@@ -338,7 +361,7 @@ def build_assignment_visuals(df_issues: pd.DataFrame) -> dict:
             why.append("new team member")
         plan.append({
             "Ticket": JIRA_BROWSE_BASE_URL + ticket["key"], "Priority": ticket["priority_bucket"], "Size": ticket["size"],
-            "Domain": domain or "—", "Jira Status": ticket["status"],
+            "Work Type": "Project" if project else "KTLO", "Domain": domain or "—", "Jira Status": ticket["status"],
             "Current Owner": ticket["assignee_name"] if ticket["assignee_name"] != "Unassigned" else "",
             "Suggested": best["person"], "Why": "; ".join(why),
             "Likely Start": when(best["start_p50"]), "Done By (P85)": when(best["finish_p85"]),
@@ -350,6 +373,8 @@ def build_assignment_visuals(df_issues: pd.DataFrame) -> dict:
         options[ticket["key"]] = pd.DataFrame([{
             "Person": s["person"], "Fits SLA": "✓" if s["fits_sla"] else "✖", "Score": round(s["score"], 2),
             "Domain Experience": round(s["domain_weight"], 1), "Similar Work": round(s["similar_credit"], 1),
+            "Parent Work %": round(100 * s["parent_share"]) if project else None,
+            "Owns Parent": "yes" if s["owns_parent"] else "",
             "Likely Start": when(s["start_p50"]),
             "Done By (P85)": when(s["finish_p85"]), "Above Usual Load": "yes" if s["person"] in overloaded else "",
         } for s in ranked])

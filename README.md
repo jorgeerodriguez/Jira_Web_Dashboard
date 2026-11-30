@@ -224,6 +224,10 @@ they're used, and only work when the app is opened from **localhost**. Shared co
 ## Recent updates
 
 November 2026:
+- **Suggested Assignments · project work follows its parent**: a ticket with a parent is *Project* work and favours the
+  people already working on that parent and the parent's owner; a ticket with no parent is *KTLO* and keeps the domain
+  and similar-ticket scoring. Top-3 hit rate 58.4% → 67.1% in the back-test (project work 42.6% → 62.7%, KTLO
+  unchanged). New *Work Type* column and parent reasons in the plan; *Parent Work %* and *Owns Parent* in Compare Options
 - **Suggested Assignments · better experience scoring**: the plan and the scorecard now count every domain on a ticket
   (hub domains only as the primary) and credit people for finishing similar past tickets from *other* requesters.
   Top-3 hit rate 55.1% → 58.1% (905 tickets, better on 39 / worse on 13 in the paired back-test); tickets with no domain
@@ -863,6 +867,7 @@ Each candidate is scored for each ticket:
 | --- | --- |
 | Domain experience | Recent completed (1.0) and active (0.5) tickets in **every domain on the ticket**, halving every 120 days: the primary domain counts in full, the others at half, and a *hub* domain (tagged on more than 10% of tickets, like GitLab, Terraform or GCP Core) only counts when it is the primary. Domains are tagged from the title, the **description** and human comments (`domains.ticket_text`; 97% of recently completed PE tickets get a domain) |
 | Similar past tickets | Credit (3× weight) for finishing the 10 most similar earlier tickets, matched on title and description (TF-IDF), by similarity and recency. Tickets from the **same requester are left out**: a requester's tickets read alike and tend to go to the same person, so counting them would copy routing habit (a requester alone "predicts" 75% of top-3s in the back-test) and lock in requesters who lean on one engineer. Works for tickets with no domain; the reason says "finished similar work, e.g. DEVOPS-123". `reports/expertise_model.py` |
+| Project or KTLO | A ticket **with a parent** (a Feature, or the ticket a sub-task belongs to) is **Project** work and also favours whoever has been working on that parent: each person's share of the parent's finished work (recency-weighted, 2× weight) plus the parent's own assignee (1× weight). A ticket **with no parent** is **KTLO** (keep the lights on) and is scored on domains and similar tickets alone, as before. The plan's *Work Type* column shows which, and the reason says "did 28% of the finished work on DEVOPS-10335" or "owns the parent …". Parentless is only a proxy for KTLO: some unlinked tickets are project work |
 | Availability and SLA fit | The Backlog queue simulation with the ticket added to the candidate's queue in ATC order, after their In Progress work, at their own speed for that priority. Gives a likely start and a P85 finish, and whether that finish beats the SLA due date (or, with no Target start yet, whether the work fits within the SLA) |
 | Load | A penalty when someone already holds 1.3× their usual WIP, and a smaller one for each ticket the plan has already given them |
 
@@ -896,9 +901,10 @@ page, so accepted changes are made by hand in both files (snippets are provided)
   current team, rank the team on domain experience from work finished **before** the ticket was created, and check
   whether the person who did it is in the top 3. Compared with a no-domain baseline (the 3 busiest people at the
   time), with a hit rate per domain (lowest first: where the domains help least). Availability isn't replayed, so it
-  scores the experience part of the suggestions only (the same scoring as the plan: all domains plus similar
-  tickets). As of 2026-11-24: **58.1%** top-3 (30.3% first choice) against a 44.6% baseline (905 tickets); the
-  primary-domain-only scoring used before scored 55.1%. The keyword, split and hidden-expertise back-tests below
+  scores the experience part of the suggestions only (the same scoring as the plan: all domains, similar tickets and
+  the parent's history, with each parent's owner replayed from the change history). As of 2026-11-30: **66.5%**
+  top-3 (40.1% first choice) against a 44.3% baseline (910 tickets); domains plus similar tickets scored 58.4%, and the
+  primary domain alone 55.6%. The keyword, split and hidden-expertise back-tests below
   still score the primary domain only, since they test tagging changes.
 - **Keywords to add to existing domains** (`reports/domain_suggestions.py`): words and phrases from the title and
   description of DEVOPS and CAR tickets (last 12 months) that no domain matches, whose tickets mostly sit in one
@@ -928,10 +934,19 @@ weights were tried, not tuned, so expect a gain of about +2 to +3 points, not ex
 | --- | --- |
 | Primary domain only (before 2026-11-24) | 55.1% |
 | All domains, hub domains only as primary | 56.5% (p = 0.08) |
-| **All domains + similar tickets from other requesters (now)** | **58.0%** (better on 39 tickets, worse on 13, p < 0.001) |
+| All domains + similar tickets from other requesters (2026-11-24) | 58.4% (better on 40 tickets, worse on 15 than primary, p = 0.001) |
+| Plus the parent's other finished work (share ×2) | 63.6% |
+| **Plus the parent's owner (×1), replayed as of each ticket's creation (now)** | **67.1%** (better on 126 tickets, worse on 21 than domains + similar, p < 0.001); 65.1% over the last 45 days |
 | Credit for related domains (co-occurrence) | 54–55%: no help |
 | Similar tickets including the same requester | 65.3%: mostly routing habit, not used |
 | The requester alone | 74.7%: why the same requester is left out |
+
+By kind of ticket (last 90 days, top-3): KTLO (511 tickets) 70.6% before and after; project work with a parent (399)
+42.6% → 62.7%; parents with a finished sibling (198) 39.4% → 69.2%. The busiest person's share of first choices fell
+from 50.5% to 40.7%, so the parent signal spreads work more than domains alone. Ignoring catch-all parents with more
+than 30 tickets (e.g. "Cost Savings Tracking", 121 tickets) scored slightly worse, so it is off. Using today's owner
+instead of the owner at the time flattered the result by about a point, which is why the back-test replays it
+(`--history`); the plan itself uses the current owner. Active (in-progress) sibling tickets aren't counted yet.
 
 Domain families built from co-occurrence (Louvain, hubs excluded) group some domains well (Airflow + Composer,
 Route53 + Fastly + CloudFront, the Applications) and others badly, and sharing credit between them didn't help.
